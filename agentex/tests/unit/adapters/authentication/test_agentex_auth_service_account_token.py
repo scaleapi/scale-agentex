@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+import traceback
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -356,7 +357,7 @@ async def call_provider(proxy_type, handle):
 
 
 @pytest.mark.parametrize("reason", ["unauthenticated", "forbidden", "unavailable"])
-@pytest.mark.parametrize("status", [401, 403, 503])
+@pytest.mark.parametrize("status", [200, 401, 403, 503])
 @pytest.mark.parametrize("proxy_type", ["authn", "authz"])
 @pytest.mark.asyncio
 async def test_service_account_rejection_is_a_service_error(
@@ -411,6 +412,56 @@ async def test_user_rejection_without_service_account_header_stays_client_error(
     assert exc.value.message == "user rejected"
 
 
+@pytest.mark.parametrize(
+    ("status", "expected", "public_message"),
+    [
+        (401, AuthenticationError, "Unauthorized – missing or invalid credentials"),
+        (403, AuthorizationError, "Forbidden – principal lacks permission"),
+    ],
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"json": {"trace": "private", "account": "private"}},
+        {"json": {"trace": "private"}},
+        {"json": {"detail": {"trace": "private"}}},
+        {"json": ["private"]},
+        {"text": "private"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_opaque_denial_bodies_stay_private(
+    status, expected, public_message, body
+):
+    def handle(request):
+        return httpx.Response(status, **body)
+
+    with pytest.raises(expected) as exc:
+        await call_provider("authz", handle)
+
+    assert exc.value.message == public_message
+    assert exc.value.detail is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"json": {"trace": "private"}},
+        {"json": {"error": {"trace": "private"}}},
+        {"html": "<html>private</html>"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_opaque_server_error_bodies_stay_out_of_diagnostics(body):
+    def handle(request):
+        return httpx.Response(500, **body)
+
+    with pytest.raises(AuthenticationServiceUnavailableError) as exc:
+        await call_provider("authn", handle)
+
+    assert exc.value.detail is None
+
+
 @pytest.mark.parametrize("status", [500, 502, 503, 504])
 @pytest.mark.parametrize("proxy_type", ["authn", "authz"])
 @pytest.mark.asyncio
@@ -442,6 +493,49 @@ async def test_provider_errors_redact_echoed_credentials(token_path, provider_re
     assert "user-secret-credential" not in exc.value.message
     assert "pod-token-value" not in exc.value.message
     assert exc.value.message == "bad [REDACTED] [REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_redacts_custom_credentials_and_decoded_cookie_values():
+    headers = {
+        "X-Auth": "auth-proof",
+        "X-Custom-Proof": "custom-proof",
+        "Cookie": r'quoted="quoted-proof"; escaped="part\054proof"; session=a%2Fb',
+    }
+
+    def handle(request):
+        return httpx.Response(
+            401,
+            json={"message": "bad auth-proof custom-proof quoted-proof part,proof a/b"},
+        )
+
+    async with httpx.AsyncClient(
+        base_url="https://auth.example", transport=httpx.MockTransport(handle)
+    ) as client:
+        with patch(
+            "src.utils.http_request_handler.get_async_client", return_value=client
+        ):
+            with pytest.raises(AuthenticationError) as exc:
+                await authn_proxy().verify_headers(headers)
+
+    assert exc.value.message == "bad " + " ".join(["[REDACTED]"] * 5)
+
+
+@pytest.mark.asyncio
+async def test_transport_error_does_not_expose_credentials_in_tracebacks(token_path):
+    token_path.write_text("pod-secret")
+
+    def handle(request):
+        raise httpx.ReadTimeout(
+            f"bad {request.headers[SERVICE_ACCOUNT_TOKEN_HEADER]}",
+            request=request,
+        )
+
+    with pytest.raises(AuthenticationServiceUnavailableError) as exc:
+        await call_provider("authn", handle)
+
+    assert exc.value.detail == "ReadTimeout"
+    assert "pod-secret" not in "".join(traceback.format_exception(exc.value))
 
 
 @pytest.mark.asyncio

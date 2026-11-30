@@ -117,9 +117,11 @@ A network/timeout failure reaching the provider is treated as service-unavailabl
 > or malformed pod-token files return `503` to the original caller and are not
 > cached. User credential failures (`401`/`403` without
 > `X-Service-Account-Auth-Error`) return `401 Unauthorized`. Authorization
-> endpoints preserve the status-code distinctions listed above. Agentex logs the
-> provider status and its error message, with any forwarded credential values
-> redacted.
+> endpoints preserve the status-code distinctions listed above. For a provider
+> `5xx`, the authentication middleware logs the upstream status and a bounded,
+> credential-redacted explanation when available. Return a string in `message`,
+> `error`, `detail`, or `description`, or send a `text/plain` explanation. Clients
+> receive a generic service-unavailable response.
 
 ### The principal context (opaque round-trip)
 

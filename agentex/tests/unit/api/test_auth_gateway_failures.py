@@ -37,13 +37,14 @@ async def gateway_client(monkeypatch, tmp_path):
         provider_requests.append(request)
         if provider_status["code"] == "timeout":
             raise httpx.ReadTimeout("user-secret pod-secret", request=request)
-        if provider_status["code"] != 200:
-            return httpx.Response(
-                provider_status["code"],
-                headers=provider_status["headers"],
-                json={"detail": "user-secret pod-secret"},
-            )
-        return httpx.Response(200, json={"user_id": "user"})
+        body = (
+            {"user_id": "user"}
+            if provider_status["code"] == 200
+            else {"detail": "directory unavailable\nuser-secret pod-secret"}
+        )
+        return httpx.Response(
+            provider_status["code"], headers=provider_status["headers"], json=body
+        )
 
     app = FastAPI()
     app.add_middleware(AgentexAuthMiddleware)
@@ -93,7 +94,9 @@ async def test_provider_unavailable_remains_retryable_and_is_not_cached(
     assert not served
     assert "user-secret" not in caplog.text
     assert "pod-secret" not in caplog.text
-    assert "[REDACTED]" not in caplog.text
+    if provider_failure in (500, 502, 503, 504):
+        assert f"Auth provider error (status {provider_failure})" in caplog.text
+        assert "directory unavailable?[REDACTED] [REDACTED]" in caplog.text
 
     provider_status["code"] = 200
     recovered = await client.get("/protected")
@@ -150,7 +153,7 @@ async def test_bad_user_credentials_log_provider_status(gateway_client, caplog):
     assert "[REDACTED]" in caplog.text
 
 
-@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("status", [200, 401, 403])
 async def test_service_account_rejection_returns_503(gateway_client, status, caplog):
     client, _, provider_status, provider_requests, served = gateway_client
     provider_status["code"] = status
@@ -166,6 +169,30 @@ async def test_service_account_rejection_returns_503(gateway_client, status, cap
     assert "pod-secret" not in caplog.text
 
     provider_status["code"] = 200
+    provider_status["headers"] = {}
     recovered = await client.get("/protected")
     assert recovered.status_code == 200
     assert len(provider_requests) == 2
+
+
+@pytest.mark.parametrize("contents", ["", " \n\t"])
+async def test_empty_then_missing_mount_warns_once(gateway_client, contents, caplog):
+    client, token_path, _, provider_requests, _ = gateway_client
+    token_path.write_text(contents)
+
+    assert (await client.get("/protected")).status_code == 200
+    warnings = [r for r in caplog.records if str(token_path) in r.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].levelname == "WARNING"
+
+    caplog.clear()
+    token_path.unlink()
+    # Different user credentials force a fresh provider request.
+    response = await client.get("/protected", headers={"authorization": "Bearer other"})
+    assert response.status_code == 200
+    assert str(token_path) not in caplog.text
+    assert len(provider_requests) == 2
+    assert all(
+        "X-Kubernetes-Service-Account-Token" not in request.headers
+        for request in provider_requests
+    )

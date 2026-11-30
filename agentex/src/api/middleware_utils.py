@@ -9,6 +9,7 @@ from sqlalchemy import select
 from src.adapters.authentication.adapter_agentex_authn_proxy import (
     AgentexAuthenticationProxy,
 )
+from src.adapters.authentication.exceptions import AuthenticationServiceUnavailableError
 from src.adapters.orm import AgentAPIKeyORM, AgentORM
 from src.config.dependencies import middleware_async_read_only_session_maker
 from src.domain.exceptions import GenericException, ServiceError
@@ -185,11 +186,13 @@ async def verify_auth_gateway(
 
 
 def _describe_provider_error(exc: Exception) -> str:
-    # Provider messages are redacted of outbound header values by
-    # HttpRequestHandler; other exceptions may embed credentials.
     if not isinstance(exc, GenericException):
         return type(exc).__name__
     description = f"{type(exc).__name__} (status {exc.code}): {exc.message}"
+    # The auth proxy redacts provider explanations before attaching them here.
+    # Other exceptions may use detail for raw responses or request data.
+    if isinstance(exc, AuthenticationServiceUnavailableError) and exc.detail:
+        description += f": {exc.detail}"
     return re.sub(r"[^\x20-\x7e]", "?", description)[:500]
 
 

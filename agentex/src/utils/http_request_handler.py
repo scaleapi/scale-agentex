@@ -1,6 +1,8 @@
 import re
 from collections.abc import Iterable
+from http.cookies import CookieError, SimpleCookie
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 
@@ -23,10 +25,19 @@ SERVICE_ACCOUNT_AUTH_ERROR_VALUES = frozenset(
     {"unauthenticated", "forbidden", "unavailable"}
 )
 _MAX_ERROR_MESSAGE_LENGTH = 200
-_CREDENTIAL_HEADER_PATTERN = re.compile(
-    r"authorization|cookie|token|key|secret|session|credential|password",
-    re.IGNORECASE,
-)
+# Providers choose their own credential headers. Only transport and content
+# negotiation headers have values that can safely be left in a diagnostic.
+_NON_CREDENTIAL_HEADERS = {
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "transfer-encoding",
+    "user-agent",
+}
 
 
 class HttpRequestHandler:
@@ -66,7 +77,6 @@ class HttpRequestHandler:
             ServiceError: For server errors or unexpected responses
         """
         client = get_async_client(base_url)
-        secrets = _credential_values(headers)
 
         try:
             # Auth credentials must not be forwarded to a redirect destination.
@@ -74,32 +84,11 @@ class HttpRequestHandler:
                 path, json=json, headers=headers, follow_redirects=False
             )
         except httpx.RequestError as err:
-            # Network/timeout errors
-            error_detail = str(err)
-            if hasattr(err, "request") and err.request:
-                error_detail = f"Request to {err.request.url} failed: {error_detail}"
-
+            # Transport exceptions and their chains may contain credentials.
             raise AuthenticationServiceUnavailableError(
                 message="Service unreachable or timed out",
-                detail=_redact(error_detail, secrets),
-            ) from err
-
-        if response.status_code == 200:
-            try:
-                return response.json()
-            except Exception as err:
-                raise ServiceError(
-                    message="Failed to parse response",
-                    detail=f"Invalid JSON: {str(err)}",
-                ) from err
-
-        # Extract error message from response if possible
-        # Redact before truncating so a cut cannot leave a partial credential.
-        error_message = (
-            _redact(HttpRequestHandler._extract_error_message(response), secrets)
-            or _redact(response.text, secrets)
-            or ""
-        )[:_MAX_ERROR_MESSAGE_LENGTH]
+                detail=type(err).__name__,
+            ) from None
 
         service_account_error = response.headers.get(SERVICE_ACCOUNT_AUTH_ERROR_HEADER)
         if service_account_error is not None:
@@ -116,8 +105,17 @@ class HttpRequestHandler:
             )
             raise AuthenticationServiceUnavailableError(
                 message=f"Auth provider rejected this service's identity ({reason})",
-                detail=error_message,
+                detail=_provider_error_message(response),
             )
+
+        if response.status_code == 200:
+            try:
+                return response.json()
+            except (ValueError, RecursionError) as err:
+                raise ServiceError(
+                    message="Failed to parse response",
+                    detail=type(err).__name__,
+                ) from None
 
         if 300 <= response.status_code < 400:
             raise AuthenticationGatewayError(
@@ -128,6 +126,7 @@ class HttpRequestHandler:
                 ),
             )
 
+        error_message = _provider_error_message(response)
         if response.status_code == 401:
             raise AuthenticationError(
                 message=error_message or "Unauthorized – missing or invalid credentials"
@@ -150,34 +149,55 @@ class HttpRequestHandler:
             detail=error_message,
         )
 
-    @staticmethod
-    def _extract_error_message(response: httpx.Response) -> str | None:
-        """Extract error message from response if possible."""
-        try:
-            data = response.json()
-            # Common error message fields
-            for field in ["message", "error", "detail", "description"]:
-                if field in data:
-                    return str(data[field])
-            # If it's a dict with a single key, try that
-            if isinstance(data, dict) and len(data) == 1:
-                return str(list(data.values())[0])
-        except Exception:
-            # If JSON parsing fails, try to return some text
-            if response.text:
-                return response.text
+
+def _provider_error_message(response: httpx.Response) -> str | None:
+    # A marked success response may contain the principal. Its body is never a
+    # diagnostic. Opaque JSON and HTML can also carry sensitive provider state.
+    if response.status_code < 400:
         return None
+    try:
+        data = response.json()
+    except (ValueError, RecursionError):
+        media_type = response.headers.get("content-type", "").partition(";")[0].strip()
+        if response.status_code < 500 or media_type.lower() != "text/plain":
+            return None
+        message = response.text
+    else:
+        if not isinstance(data, dict):
+            return None
+        for field in ("message", "error", "detail", "description"):
+            message = data.get(field)
+            if isinstance(message, str) and message:
+                break
+        else:
+            return None
 
-
-def _credential_values(headers: dict[str, str] | None) -> list[str]:
-    return [
-        value
-        for name, value in (headers or {}).items()
-        if _CREDENTIAL_HEADER_PATTERN.search(name)
+    # Include headers added by the shared HTTP client, such as cookies. Redact
+    # before truncating so the cut cannot expose a partial credential.
+    return _redact(message, _credential_values(response.request.headers))[
+        :_MAX_ERROR_MESSAGE_LENGTH
     ]
 
 
-def _redact(text: str | None, secrets: Iterable[str]) -> str | None:
+def _credential_values(headers: httpx.Headers) -> Iterable[str]:
+    for name, value in headers.multi_items():
+        if name in _NON_CREDENTIAL_HEADERS:
+            continue
+        yield value
+        if name == "cookie":
+            # Providers can report a parsed cookie value without its wire quotes,
+            # escapes, or percent encoding.
+            cookies = SimpleCookie()
+            try:
+                cookies.load(value)
+            except CookieError:
+                continue
+            for cookie in cookies.values():
+                yield cookie.value
+                yield unquote(cookie.value)
+
+
+def _redact(text: str, secrets: Iterable[str]) -> str:
     """Remove outbound header values (credentials) a provider may echo back."""
     if not text:
         return text
