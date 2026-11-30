@@ -1,11 +1,15 @@
+from asyncio import CancelledError
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack
+from functools import partial
 from typing import Annotated, Any
 
+from anyio import CancelScope
 from fastapi import Depends
 
 from src.adapters.crud_store.exceptions import ItemDoesNotExist
 from src.adapters.streams.adapter_redis import DRedisStreamRepository
-from src.api.schemas.authorization_types import AgentexResource
+from src.api.schemas.authorization_types import AgentexResource, AuthorizedOperationType
 from src.domain.entities.agents import ACPType, AgentEntity
 from src.domain.entities.events import EventEntity
 from src.domain.entities.task_message_updates import TaskMessageUpdateEntity
@@ -67,10 +71,6 @@ class AgentTaskService:
         Returns:
             Task containing the created task info
         """
-        # Register the task in the authorization graph before persisting: a
-        # registration failure aborts the request with no orphaned row. If the
-        # persist fails after a successful registration, the compensating
-        # deregister_resource below prevents a dangling authorization entry.
         task_entity = TaskEntity(
             id=orm_id(),
             name=task_name,
@@ -79,28 +79,44 @@ class AgentTaskService:
             params=task_params,
             task_metadata=task_metadata,
         )
-        await self.authorization_service.register_resource(
-            AgentexResource.task(task_entity.id),
-            parent=AgentexResource.agent(agent.id),
-        )
-        try:
-            if grant_owner is not None:
-                await grant_owner(task_entity)
-            return await self.task_repository.create(
-                agent_id=agent.id,
-                task=task_entity,
+        resource = AgentexResource.task(task_entity.id)
+
+        async def compensate(
+            action: Callable[[AgentexResource], Awaitable[None]], description: str
+        ) -> None:
+            with CancelScope(shield=True):
+                try:
+                    await action(resource)
+                except (Exception, CancelledError):
+                    logger.exception(
+                        "Failed to %s for task %s", description, task_entity.id
+                    )
+
+        async with AsyncExitStack() as rollback:
+            # Register and grant can take effect even if the response is lost.
+            rollback.push_async_callback(
+                compensate,
+                self.authorization_service.deregister_resource,
+                "deregister resource",
             )
-        except Exception:
-            try:
-                await self.authorization_service.deregister_resource(
-                    AgentexResource.task(task_entity.id),
+            await self.authorization_service.register_resource(
+                resource, parent=AgentexResource.agent(agent.id)
+            )
+            if grant_owner is not None:
+                rollback.push_async_callback(
+                    compensate,
+                    partial(
+                        self.authorization_service.revoke,
+                        operation=AuthorizedOperationType.create,
+                    ),
+                    "revoke ownership",
                 )
-            except Exception:
-                logger.exception(
-                    "task authorization deregister failed for unpersisted task %s",
-                    task_entity.id,
-                )
-            raise
+                await grant_owner(task_entity)
+            created = await self.task_repository.create(
+                agent_id=agent.id, task=task_entity, on_possible_commit=rollback.pop_all
+            )
+            rollback.pop_all()
+            return created
 
     async def create_task_and_forward_to_acp(
         self,

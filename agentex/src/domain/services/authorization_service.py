@@ -63,7 +63,12 @@ class AuthorizationService:
         return result
 
     async def revoke(
-        self, resource: AgentexResource, *, commit: bool = True, principal_context=...
+        self,
+        resource: AgentexResource,
+        *,
+        operation: AuthorizedOperationType = AuthorizedOperationType.delete,
+        commit: bool = True,
+        principal_context=...,
     ) -> None:
         if self._bypass():
             logger.info("Authorization bypassed for revoke operation")
@@ -71,7 +76,7 @@ class AuthorizationService:
 
         logger.info(
             "[authorization_service] Revoking %s permission on %s:%s",
-            AuthorizedOperationType.delete,
+            operation,
             resource.type,
             resource.selector,
         )
@@ -81,10 +86,10 @@ class AuthorizationService:
             if principal_context is not ...
             else self.principal_context,
             resource,
-            AuthorizedOperationType.delete,
+            operation,
         )
         logger.info(
-            f"Revoked {AuthorizedOperationType.delete} permission on {resource.type}:{resource.selector}"
+            f"Revoked {operation} permission on {resource.type}:{resource.selector}"
         )
         return result
 

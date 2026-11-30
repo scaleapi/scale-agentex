@@ -1,10 +1,12 @@
-from collections.abc import Sequence
+from asyncio import CancelledError
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import Depends
 from sqlalchemy import cast, distinct, func, select, update
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from src.adapters.crud_store.adapter_postgres import (
     ColumnPrimitiveValue,
@@ -164,37 +166,56 @@ class TaskRepository(PostgresCRUDRepository[TaskORM, TaskEntity, TaskRelationshi
             result = await session.execute(query)
             return [row[0] for row in result.all()]
 
-    async def create(self, agent_id: str, task: TaskEntity) -> TaskEntity:
-        """Create task and establish agent relationships"""
+    async def create(
+        self,
+        agent_id: str,
+        task: TaskEntity,
+        *,
+        on_possible_commit: Callable[[], object] | None = None,
+    ) -> TaskEntity:
+        """Create the task and its relationships.
 
+        on_possible_commit lets a caller retain external state once the commit
+        has succeeded or its outcome could no longer be confirmed.
+        """
         async with (
             self.start_async_db_session(True) as session,
             async_sql_exception_handler(),
         ):
-            task_data = task.to_dict()
-
-            orm = self.orm(**task_data)
+            orm = self.orm(**task.to_dict())
             session.add(orm)
-            await session.flush()  # Get the task ID
-
-            # Add agent relationships
-            task_agent = TaskAgentORM(task_id=orm.id, agent_id=agent_id)
-            session.add(task_agent)
-
-            # Create a new agent task tracker
-            agent_task_tracker = AgentTaskTrackerORM(
-                agent_id=agent_id,
-                task_id=orm.id,
-                last_processed_event_id=None,
-                status=None,
-                status_reason=None,
+            await session.flush()
+            session.add(TaskAgentORM(task_id=orm.id, agent_id=agent_id))
+            session.add(
+                AgentTaskTrackerORM(
+                    agent_id=agent_id,
+                    task_id=orm.id,
+                    last_processed_event_id=None,
+                    status=None,
+                    status_reason=None,
+                )
             )
-            session.add(agent_task_tracker)
-            await session.commit()
+            await session.flush()
             await session.refresh(orm)
-
-            # Return with agents populated
-            return TaskEntity.model_validate(orm)
+            created = TaskEntity.model_validate(orm)
+            try:
+                await session.commit()
+            except IntegrityError:
+                # A deferred constraint failure definitively rolled back.
+                raise
+            except (Exception, CancelledError):
+                # A timed-out or cancelled COMMIT may still succeed. Even a
+                # fresh query on the writer can miss a transaction in flight.
+                logger.warning(
+                    "Commit outcome unknown for task %s; retaining authorization",
+                    task.id,
+                )
+                if on_possible_commit is not None:
+                    on_possible_commit()
+                raise
+            if on_possible_commit is not None:
+                on_possible_commit()
+            return created
 
     async def update(self, task: TaskEntity) -> TaskEntity:
         """Update task, preserving agent relationships"""
