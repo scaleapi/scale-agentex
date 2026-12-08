@@ -1,0 +1,24 @@
+apiVersion: v3
+kind: repository
+metadata:
+  name: "github.com/scaleapi/scale-agentex"
+  displayName: "scale-agentex"
+  description: "Open source codebase for Scale Agentex"
+  owner: "agentex-team"
+  tags:
+    - "team:agentex-team"
+    - "product:scale-agentex"
+    - "repo:scaleapi/scale-agentex"
+    - "catalog-version:0.0"
+  links:
+    - name: "scale-agentex GitHub Repository"
+      type: repo
+      provider: github
+      url: "https://github.com/scaleapi/scale-agentex"
+    - name: "agentex-team GitHub owning team"
+      type: other
+      provider: github
+      url: "https://github.com/orgs/scaleapi/teams/agentex-team"
+spec:
+  lifecycle: development
+  tier: tier3
