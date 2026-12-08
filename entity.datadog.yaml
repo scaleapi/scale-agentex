@@ -21,4 +21,3 @@ metadata:
       url: "https://github.com/orgs/scaleapi/teams/agentex-team"
 spec:
   lifecycle: development
-  tier: tier3
