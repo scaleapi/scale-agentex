@@ -19,5 +19,3 @@ metadata:
       type: other
       provider: github
       url: "https://github.com/orgs/scaleapi/teams/agentex-team"
-spec:
-  lifecycle: development
