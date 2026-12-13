@@ -1,8 +1,11 @@
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 
 import { formatDistanceToNow } from 'date-fns';
-import { CalendarClock } from 'lucide-react';
+import { CalendarClock, Trash2 } from 'lucide-react';
 
+import { useAgentexClient } from '@/components/providers';
+import { DeleteTaskModal } from '@/components/task-sidebar/delete-task-modal';
+import { IconButton } from '@/components/ui/icon-button';
 import { ResizableSidebar } from '@/components/ui/resizable-sidebar';
 import {
   SearchParamKey,
@@ -18,7 +21,9 @@ type TaskButtonProps = {
 };
 
 function TaskButtonImpl({ task }: TaskButtonProps) {
+  const { agentexClient } = useAgentexClient();
   const { taskID, updateParams } = useSafeSearchParams();
+  const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   const taskName = createTaskName(task);
   const scheduledTask = isScheduledTask(task);
 
@@ -60,31 +65,56 @@ function TaskButtonImpl({ task }: TaskButtonProps) {
     return `${firstAgent.name} + ${task.agents.length - 1} more`;
   }, [task.agents]);
 
+  const handleDeleted = useCallback(() => {
+    if (taskID === task.id) {
+      updateParams({ [SearchParamKey.TASK_ID]: null });
+    }
+  }, [taskID, task.id, updateParams]);
+
   return (
-    <ResizableSidebar.Button
-      onClick={() => handleTaskSelect(task.id)}
-      isSelected={taskID === task.id}
-      className={cn('flex flex-col gap-1 text-left')}
-    >
-      <span className="flex w-full items-center gap-1.5 truncate text-sm">
-        {scheduledTask && (
-          <CalendarClock className="text-muted-foreground size-3.5 shrink-0" />
-        )}
-        <span className="truncate">{taskName}</span>
-      </span>
-      <div
-        className={cn(
-          'text-muted-foreground w-full truncate text-xs',
-          (task.agents && task.agents.length > 0) || task.created_at
-            ? 'block'
-            : 'invisible'
-        )}
+    <div className="group relative">
+      <ResizableSidebar.Button
+        onClick={() => handleTaskSelect(task.id)}
+        isSelected={taskID === task.id}
+        className={cn('flex flex-col gap-1 text-left')}
       >
-        {createdAtString}
-        {task.agents && task.agents.length > 0 && task.created_at && ' • '}
-        {agentsString}
-      </div>
-    </ResizableSidebar.Button>
+        <span className="flex w-full items-center gap-1.5 truncate text-sm">
+          {scheduledTask && (
+            <CalendarClock className="text-muted-foreground size-3.5 shrink-0" />
+          )}
+          <span className="truncate">{taskName}</span>
+        </span>
+        <div
+          className={cn(
+            'text-muted-foreground w-full truncate text-xs',
+            (task.agents && task.agents.length > 0) || task.created_at
+              ? 'block'
+              : 'invisible'
+          )}
+        >
+          {createdAtString}
+          {task.agents && task.agents.length > 0 && task.created_at && ' • '}
+          {agentsString}
+        </div>
+      </ResizableSidebar.Button>
+      <IconButton
+        icon={Trash2}
+        iconSize="sm"
+        variant="ghost"
+        label={`Delete ${taskName}`}
+        className="absolute top-1.5 right-1.5 size-7 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+        onClick={() => setIsDeleteOpen(true)}
+      />
+      {isDeleteOpen && (
+        <DeleteTaskModal
+          agentexClient={agentexClient}
+          taskId={task.id}
+          taskName={taskName}
+          onClose={() => setIsDeleteOpen(false)}
+          onDeleted={handleDeleted}
+        />
+      )}
+    </div>
   );
 }
 
