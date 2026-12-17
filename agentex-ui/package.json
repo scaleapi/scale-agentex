@@ -83,7 +83,7 @@
     "jsdom": "^27.1.0",
     "prettier": "^3.4.2",
     "prettier-plugin-tailwindcss": "^0.7.1",
-    "vite": "^7.3.2",
+    "vite": "^7.3.8",
     "vitest": "^4.0.6"
   }
 }
